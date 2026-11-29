@@ -1,0 +1,271 @@
+const SCRIPT_PROP = PropertiesService.getScriptProperties();
+const STATE_KEY = "ARISAN_WAERUA_FULL_STATE_JSON";
+
+// Opsional: isi ID spreadsheet jika script dibuat di luar file Google Sheets
+// Contoh: "1thdQghrWToK3UDt4BPraFoIIzQgH65AS0aMj2coILNc"
+const SPREADSHEET_ID = "";
+
+const SHEET_NAMES = {
+  anggota: "Anggota",
+  setoran: "Setoran",
+  pengeluaran: "Pengeluaran",
+  rapat: "Rapat",
+  jadwal: "Jadwal_Pesta",
+  sudahPesta: "Sudah_Pesta",
+  logs: "Logs"
+};
+
+function getDefaultState() {
+  const now = new Date();
+  const bulanId = [
+    "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+  ];
+  const tz = Session.getScriptTimeZone() || "Asia/Jakarta";
+  return {
+    info: {
+      Admin_User: "admin",
+      Admin_Pass: "1234",
+      Nama_Panitia: "PANITIA ARISAN STOR TARIK",
+      Judul_Laporan: "LAPORAN SUMBANGAN TUAN PESTA",
+      Alamat: "Kampung Wae Rua - RT 01 & RT 02",
+      Kontak: "",
+      Catatan_Kop: "",
+      Tanggal_Kegiatan: "",
+      Tuan_Pesta: "",
+      Tahun_Ke: "Tahun Ke-1",
+      Periode_Tahun: String(now.getFullYear()),
+      Periode_Bulan: bulanId[now.getMonth()],
+      Periode_Tanggal: Utilities.formatDate(now, tz, "yyyy-MM-dd"),
+      Ketua_Pelaksana: "",
+      Bendahara: "",
+      Mode_TTD: "manual",
+      Logo_Base64: "",
+      TTD_Tuan_Pesta: "",
+      TTD_Ketua: "",
+      TTD_Bendahara: "",
+      Api_Url: ""
+    },
+    dynamicCols: ["Sate", "Lagu", "Teing_Hang", "Kepok_Tuak"],
+    anggota: [],
+    setoran: [],
+    pengeluaran: [],
+    rapat: [],
+    jadwal: [],
+    sudahPesta: [],
+    logs: [],
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function getSpreadsheet() {
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) return active;
+  if (SPREADSHEET_ID && SPREADSHEET_ID.trim() !== "") {
+    return SpreadsheetApp.openById(SPREADSHEET_ID.trim());
+  }
+  return null;
+}
+
+function readStoredState() {
+  const def = getDefaultState();
+  const raw = SCRIPT_PROP.getProperty(STATE_KEY);
+  if (!raw) return def;
+  try {
+    const parsed = JSON.parse(raw);
+    const merged = Object.assign({}, def, parsed);
+    merged.info = Object.assign({}, def.info, parsed.info || {});
+    if (!Array.isArray(merged.dynamicCols) || !merged.dynamicCols.length) {
+      merged.dynamicCols = def.dynamicCols;
+    }
+    ["anggota", "setoran", "pengeluaran", "rapat", "jadwal", "sudahPesta", "logs"].forEach((k) => {
+      if (!Array.isArray(merged[k])) merged[k] = [];
+    });
+    return merged;
+  } catch (err) {
+    Logger.log("readStoredState error: " + err.message);
+    return def;
+  }
+}
+
+function writeStoredState(incoming) {
+  const current = readStoredState();
+  const payload = incoming && typeof incoming.data === "object" && !Array.isArray(incoming.data)
+    ? incoming.data
+    : (incoming || {});
+
+  const next = {
+    info: Object.assign({}, current.info, payload.info || {}),
+    dynamicCols: Array.isArray(payload.dynamicCols) && payload.dynamicCols.length
+      ? payload.dynamicCols
+      : current.dynamicCols,
+    anggota: Array.isArray(payload.anggota) ? payload.anggota : current.anggota,
+    setoran: Array.isArray(payload.setoran) ? payload.setoran : current.setoran,
+    pengeluaran: Array.isArray(payload.pengeluaran) ? payload.pengeluaran : current.pengeluaran,
+    rapat: Array.isArray(payload.rapat) ? payload.rapat : current.rapat,
+    jadwal: Array.isArray(payload.jadwal) ? payload.jadwal : current.jadwal,
+    sudahPesta: Array.isArray(payload.sudahPesta) ? payload.sudahPesta : current.sudahPesta,
+    logs: Array.isArray(payload.logs) ? payload.logs.slice(0, 300) : current.logs,
+    updatedAt: new Date().toISOString()
+  };
+
+  SCRIPT_PROP.setProperty(STATE_KEY, JSON.stringify(next));
+  syncMirrorSheets(next);
+  return next;
+}
+
+function syncMirrorSheets(stateObj) {
+  try {
+    const ss = getSpreadsheet();
+    if (!ss) {
+      Logger.log("syncMirrorSheets: Spreadsheet tidak ditemukan. Isi SPREADSHEET_ID atau buka dari Ekstensi > Apps Script di dalam Google Sheets.");
+      return;
+    }
+
+    writeSheetRows(
+      ss,
+      SHEET_NAMES.anggota,
+      ["ID", "No_Anggota", "Nama_KK", "Nama_Kepala_Keluarga", "No_HP", "Alamat", "Status_Anggota"],
+      stateObj.anggota
+    );
+
+    const baseSetoranCols = [
+      "ID", "Tuan_Pesta", "Tahun_Ke", "Periode_Tahun", "Periode_Bulan", "Periode_Tanggal",
+      "No_Anggota", "Nama_KK", "Nama_Kepala_Keluarga", "Nama_Penyumbang",
+      "Wajib", "Beras_Kg"
+    ];
+    const setoranCols = baseSetoranCols
+      .concat(stateObj.dynamicCols || [])
+      .concat(["Total_Uang", "Tanggal_Setor", "Status", "Catatan", "Riwayat_JSON"]);
+    writeSheetRows(ss, SHEET_NAMES.setoran, setoranCols, stateObj.setoran);
+
+    writeSheetRows(
+      ss,
+      SHEET_NAMES.pengeluaran,
+      ["ID", "Tanggal", "Keterangan", "Kategori", "Jumlah_Uang", "Catatan"],
+      stateObj.pengeluaran
+    );
+
+    writeSheetRows(
+      ss,
+      SHEET_NAMES.rapat,
+      ["ID", "Tanggal_Rapat", "Peserta", "Usulan_Penerima", "Hasil_Kesepakatan", "Catatan_Keputusan", "Dokumentasi", "Catatan_Rapat"],
+      stateObj.rapat
+    );
+
+    writeSheetRows(
+      ss,
+      SHEET_NAMES.jadwal,
+      ["ID", "Penerima_Pesta", "Tahun_Ke", "Tanggal_Pesta", "Lokasi_Pesta", "Penerima_Berikutnya", "Hasil_Kesepakatan", "Status_Kegiatan"],
+      stateObj.jadwal
+    );
+
+    writeSheetRows(
+      ss,
+      SHEET_NAMES.sudahPesta,
+      ["ID", "Nama_Anggota", "Tahun_Ke", "Periode_Tahun", "Periode_Bulan", "Tanggal_Pesta", "Lokasi_Pesta", "Catatan"],
+      stateObj.sudahPesta
+    );
+
+    writeSheetRows(
+      ss,
+      SHEET_NAMES.logs,
+      ["Waktu", "Aksi", "Detail"],
+      stateObj.logs
+    );
+  } catch (err) {
+    Logger.log("syncMirrorSheets error: " + err.message);
+  }
+}
+
+function writeSheetRows(ss, sheetName, headers, rows) {
+  let sh = ss.getSheetByName(sheetName);
+  if (!sh) sh = ss.insertSheet(sheetName);
+  sh.clearContents();
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+
+  if (!Array.isArray(rows) || !rows.length) return;
+  const matrix = rows.map((r) => headers.map((h) => {
+    const v = r[h];
+    if (v === undefined || v === null) return "";
+    if (typeof v === "object") return JSON.stringify(v);
+    return v;
+  }));
+  sh.getRange(2, 1, matrix.length, headers.length).setValues(matrix);
+}
+
+// Jalankan fungsi ini langsung dari toolbar Apps Script lalu klik Run untuk membuat seluruh sheet otomatis
+function setupDatabaseSheets() {
+  const ss = getSpreadsheet();
+  if (!ss) {
+    throw new Error("Spreadsheet tidak ditemukan. Isi SPREADSHEET_ID di bagian atas Code.gs atau buka Apps Script dari Ekstensi di dalam Google Sheets.");
+  }
+  const stateObj = readStoredState();
+  SCRIPT_PROP.setProperty(STATE_KEY, JSON.stringify(stateObj));
+  syncMirrorSheets(stateObj);
+  return "Database otomatis siap pada spreadsheet: " + ss.getName();
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet(e) {
+  const action = (e && e.parameter && e.parameter.action) ? String(e.parameter.action) : "getAllData";
+  const stateObj = readStoredState();
+
+  if (action === "ping") {
+    return jsonResponse({ status: "ok", message: "API Arisan Wae Rua aktif", updatedAt: stateObj.updatedAt });
+  }
+
+  return jsonResponse({
+    status: "ok",
+    data: stateObj,
+    info: stateObj.info,
+    dynamicCols: stateObj.dynamicCols,
+    anggota: stateObj.anggota,
+    setoran: stateObj.setoran,
+    pengeluaran: stateObj.pengeluaran,
+    rapat: stateObj.rapat,
+    jadwal: stateObj.jadwal,
+    sudahPesta: stateObj.sudahPesta,
+    logs: stateObj.logs,
+    updatedAt: stateObj.updatedAt
+  });
+}
+
+function doPost(e) {
+  try {
+    let body = {};
+    if (e && e.postData && e.postData.contents) {
+      body = JSON.parse(e.postData.contents);
+    } else if (e && e.parameter && e.parameter.payload) {
+      body = JSON.parse(e.parameter.payload);
+    }
+
+    const action = body.action || (e && e.parameter && e.parameter.action) || "saveAllData";
+
+    if (action === "saveAllData" || action === "syncAll" || body.data) {
+      const saved = writeStoredState(body);
+      return jsonResponse({ status: "ok", message: "Data tersimpan ke Google Sheets", updatedAt: saved.updatedAt, data: saved });
+    }
+
+    const current = readStoredState();
+    const sheetKey = body.sheet || body.target;
+    const record = body.record || body.item || body.row;
+
+    if (sheetKey && current[sheetKey] && Array.isArray(current[sheetKey]) && record && record.ID) {
+      const idx = current[sheetKey].findIndex((x) => String(x.ID) === String(record.ID));
+      if (idx >= 0) current[sheetKey][idx] = record;
+      else current[sheetKey].push(record);
+      const saved = writeStoredState(current);
+      return jsonResponse({ status: "ok", message: "Record diperbarui di Google Sheets", updatedAt: saved.updatedAt, data: saved });
+    }
+
+    return jsonResponse({ status: "ok", message: "Tidak ada perubahan spesifik", data: current });
+  } catch (err) {
+    return jsonResponse({ status: "error", message: err.message || String(err) });
+  }
+}
